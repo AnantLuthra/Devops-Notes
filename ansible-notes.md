@@ -17,6 +17,9 @@
   - [Creating a user \& using it](#creating-a-user--using-it)
   - [Variables in Ansible](#variables-in-ansible)
     - [Different ways to define variables in Ansible:](#different-ways-to-define-variables-in-ansible)
+  - [Using find module in Ansible](#using-find-module-in-ansible)
+  - [Stat module in Ansible](#stat-module-in-ansible)
+  - [Conditionals in Ansible](#conditionals-in-ansible)
 
 
 ## What is Ansible?
@@ -399,3 +402,42 @@ ansible-playbook playbook.yml -e "app_name=nodejs-app app_version=1.0.0"
 ```
 
 Note: We should avoid naming our variables with python reserved keywords like `list`, `dict`, `str`, etc, and playbook keywords like `hosts`, `tasks`, `vars`, etc, as it will throw an error.
+
+## Using find module in Ansible
+- The `find` module is used where we need to get the file or directory information from the remote server for doing some stuff, like renaming, moving, deleting, etc. It is used to search for files and directories on remote hosts based on various criteria such as name, size, permissions, and more.
+- Example of using `find` module is below:
+```yaml
+- name: Find all .log files in /var/log directory
+  find:
+    paths: /var/log
+    patterns: "*.log"
+  register: log_files
+- name: Display the found log files
+  debug:
+    var: log_files.files
+```
+
+## Stat module in Ansible
+- The `stat` module is used to retrieve information about files and directories on remote hosts. It provides details such as file size, permissions, ownership, and modification time. This module is useful for checking the existence of files or directories and gathering their attributes before performing further actions.
+- Example of using `stat` module is below:
+```yaml
+- name: Check the status of a file
+  stat:
+    path: /path/to/file
+  register: file_stat
+- name: Display the file status
+  debug:
+    var: file_stat.stat
+```
+
+## Conditionals in Ansible
+- Conditionals in Ansible allow you to control the execution of tasks based on certain conditions. You can use the `when` keyword to specify a condition that must be met for a task to run. This is useful for making your playbooks more dynamic and adaptable to different scenarios.
+- Example of using conditionals in Ansible is below:
+```yaml
+- name: Install nginx only if it is not already installed
+  apt:
+    name: nginx
+    state: present
+  when: ansible_facts.packages['nginx'] is not defined
+```
+
