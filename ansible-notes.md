@@ -20,6 +20,20 @@
   - [Using find module in Ansible](#using-find-module-in-ansible)
   - [Stat module in Ansible](#stat-module-in-ansible)
   - [Conditionals in Ansible](#conditionals-in-ansible)
+  - [Creating user \& group and assigning permissions](#creating-user--group-and-assigning-permissions)
+  - [Editing files using Ansible](#editing-files-using-ansible)
+    - [Using block directive](#using-block-directive)
+    - [Using lineinfile module](#using-lineinfile-module)
+  - [Using wait\_for module](#using-wait_for-module)
+  - [Adding a group to a user](#adding-a-group-to-a-user)
+  - [Using docker module in Ansible](#using-docker-module-in-ansible)
+    - [Using docker compose to deploy a multi-container application](#using-docker-compose-to-deploy-a-multi-container-application)
+  - [Running ansible playbook through Terraform](#running-ansible-playbook-through-terraform)
+  - [Dynamic Inventory in Ansible](#dynamic-inventory-in-ansible)
+  - [Deploying application into aws eks cluster](#deploying-application-into-aws-eks-cluster)
+  - [Creating dedicated control node for ansible](#creating-dedicated-control-node-for-ansible)
+    - [Things to install for setup of control node:](#things-to-install-for-setup-of-control-node)
+  - [Roles](#roles)
 
 
 ## What is Ansible?
@@ -441,3 +455,411 @@ Note: We should avoid naming our variables with python reserved keywords like `l
   when: ansible_facts.packages['nginx'] is not defined
 ```
 
+## Creating user & group and assigning permissions
+- The `user` module is used to create and manage user accounts on remote hosts. You can specify the username, group, home directory, shell, and other attributes. The `group` module is used to create and manage groups.
+- Example of creating a user and group and assigning permissions is below:
+```yaml
+- name: Create a new group
+  group:
+    name: mygroup
+    state: present
+- name: Create a new user and assign to the group
+  user:
+    name: myuser
+    group: mygroup
+    state: present
+    shell: /bin/bash
+- name: Set permissions for the user's home directory
+  file:
+    path: /home/myuser
+    owner: myuser
+    group: mygroup
+    mode: '0755'
+```
+
+## Editing files using Ansible
+
+### Using block directive
+- The `block` directive in Ansible allows you to group multiple tasks together and apply common attributes, such as error handling or conditional execution, to all tasks within the block. This is useful for organizing your playbooks and managing complex workflows.
+- Example of using `block` in Ansible is below:
+```yaml
+- name: Start nexus play with nexus user
+  hosts: webserver
+  vars_files:
+    - "my-vars.yaml"
+  tasks:
+    - name: set run_as_user to nexus
+      blockinfile:
+        path: /opt/nexus/bin/nexus.rc
+        block: |
+          run_as_user="nexus"
+```
+
+### Using lineinfile module
+- The `lineinfile` module in Ansible is used to manage lines in text files. It allows you to add, modify, or remove specific lines based on patterns. This is particularly useful for configuration files where you need to ensure certain settings are present or absent.
+- Example of using `lineinfile` module is below:
+```yaml
+  tasks:
+    - name: set run_as_user to nexus
+      lineinfile:
+        path: /opt/nexus/bin/nexus.rc
+        line: 'run_as_user="nexus"'
+        create: yes
+        owner: nexus
+        group: nexus
+        mode: "0644"
+```
+- Above example was just creating the file if it doesn't exist, and adding the line to it. We can also use `regexp` parameter to search for a specific line and replace it with the new line. Example of this is below:
+```yaml
+  tasks:
+    - name: set run_as_user to nexus
+      lineinfile:
+        path: /opt/nexus/bin/nexus.rc
+        regexp: '^run_as_user='
+        line: 'run_as_user="nexus"'
+        create: yes
+        owner: nexus
+        group: nexus
+        mode: "0644"
+```
+
+## Using wait_for module
+- The `wait_for` module in Ansible is used to pause the execution of a playbook until a certain condition is met. This can be useful for waiting for a service to start, a port to become available, or a file to be created. You can specify the timeout and the condition to wait for.
+- Example of using `wait_for` module is below:
+```yaml
+- name: Wait for Nexus port 8081 to open
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 8081
+    state: started
+    delay: 10
+    timeout: 120
+```
+
+## Adding a group to a user
+- We can use the `user` module to add a user to a group in Ansible. This is useful for managing user permissions and access control on remote hosts. You can specify the username and the group name to which the user should be added.
+- But after adding a user to a group, the change will not be reflected in the current session. So we need to reset the connection to reflect the added group. We can use `meta: reset_connection` for this purpose.
+- Example of adding a user to a group and resetting the connection is below:
+```yaml
+- name: add ec2-user to docker group
+  hosts: docker_server
+  become: yes
+  tasks:
+    - name: add ec2-user to docker group
+      user:
+        name: ec2-user
+        group: docker
+    - name: reset the connection # to reflect the added group
+      meta: reset_connection
+```
+
+## Using docker module in Ansible
+- The `docker_container` module in Ansible is used to manage Docker containers on remote hosts. It allows you to create, start, stop, and remove containers, as well as configure their settings such as environment variables, ports, and volumes. This module is part of the `community.docker` collection.
+- Example of using `docker_container` module in Ansible is below:
+```yaml
+- name: Create a data container
+  community.docker.docker_container:
+    name: mydata
+    image: busybox
+    volumes:
+      - /data
+- name: Start a container with a command
+  community.docker.docker_container:
+    name: sleepy
+    image: ubuntu:14.04
+    command: ["sleep", "infinity"]
+- name: Add container to networks
+  community.docker.docker_container:
+    name: sleepy
+    networks:
+      - name: TestingNet
+        ipv4_address: 172.17.0.10
+      - name: TestingNet2
+        ipv4_address: 172.17.0.11
+```
+
+### Using docker compose to deploy a multi-container application
+- We can use the `docker_compose` module in Ansible to deploy a multi-container application using a Docker Compose file. This module allows you to manage the lifecycle of your application, including starting, stopping, and removing containers defined in the Compose file. You can specify the path to the Compose file and the desired state of the application.
+- Example of using `docker_compose` module in Ansible is below:
+```yaml
+tasks:
+  - name: copy docker compose
+    copy:
+      src: /path-to-docker-compose.yaml
+      dest: /home/ec2-user/docker-compose.yaml
+
+  - name: docker login
+    docker_login:
+      username: anantluthra
+      password: "{{dockerhub_pass}}"
+
+  - name: start container with docker-compose file
+    community.docker.docker_compose_v2:
+      project_src: /home/ec2-user
+      state: present
+```
+
+> Important Note: We should always try to make our playbooks more general - so that it can be used for different servers present in different cloud platforms.
+
+## Running ansible playbook through Terraform
+- We can run ansible playbook through terraform using `local-exec` provisioner. This is useful when we want to automate the deployment of our application using terraform and ansible together. We can use terraform to create the infrastructure and then use ansible to configure the servers and deploy the application.
+- Example of running ansible playbook through terraform is below:
+```hcl
+resource "null_resource" "ansible_playbook" {
+  provisioner "local-exec" {
+    command = "ansible-playbook -i inventory playbook.yml"
+  }
+}
+```
+- For more detailed info about this proj visit [here](https://github.com/fsiegrist/devops-bootcamp-15-ansible/tree/main/demo-projects/4-ansible-integration-in-terraform#optional-using-the-terraform-null_resource)
+
+## Dynamic Inventory in Ansible
+- Dynamic inventory in Ansible allows you to generate the inventory of hosts dynamically, based on external data sources such as cloud providers, databases, or APIs. This is useful when you have a large number of hosts that change frequently, and you want to avoid maintaining a static inventory file. Ansible provides several built-in dynamic inventory scripts for popular cloud providers like AWS, Azure, and GCP.
+- Below is an example of using dynamic inventory with AWS EC2 instances: 
+`inventory_aws_ec2.yml`
+```yaml
+---
+plugin: aws_ec2
+regions:
+  - ap-south-1
+# filters:
+#   tag:Name: dev*
+#   instance-state-name: running
+keyed_groups:
+  - key: tags
+    prefix: 'tag'
+```
+- And this and the hosts file which will be having the ip of static servers - will reside inside the `inventory` directory. And we can mention this in our `ansible.cfg` file as below:
+```ini
+[defaults]
+host_key_checking = False
+inventory = ./inventory   # here
+
+enable_plugins = aws_ec2, ini  # we're using aws_ec2 plugin for dynamic inventory.
+deprecation_warnings=False
+
+remote_user = ec2-user
+private_key_file = ~/.ssh/id_ed25519
+```
+
+- We can get the list of all the hosts in our dynamic inventory using the command:
+```bash
+ansible-inventory -i inventory/inventory_aws_ec2.yml --list
+```
+or using graph command
+```bash
+ansible-inventory -i inventory/inventory_aws_ec2.yml --graph
+```
+We will get output with this graph parameter like this.
+```bash
+@all:
+  |--@tag_Name_dev
+  |  |--i-0a1b2c3d4e5f6g7h8
+  |  |--i-1a2b3c4d5e6f7g8h9
+  |--@tag_Name_prod
+  |  |--i-2a3b4c5d6e7f8g9h0
+```
+
+And as we've also done grouping of servers in this dynamic inventory we can now mention these groups in our playbook as below:
+```yaml
+- name: deploy nodejs app
+  hosts: tag_Name_dev
+  tasks:
+    - name: Copy and unpack the nodejs tar file
+      unarchive:
+        src: /home/anantluthra/ans-projs/nodejs-app/nodejs-app-1.0.0.tgz
+        dest: /home/anant
+```
+
+## Deploying application into aws eks cluster
+- First of all create your eks cluster with nodegroup, and then create a kubeconfig file for your cluster.
+Command to get the kubeconfig file for our eks cluster is below:
+```bash
+aws eks update-kubeconfig --region ap-south-1 --name <cluster-name> --kubeconfig path/to/kubeconfig_<cluster-name>.yaml
+```
+
+- And we'll use `kubernetes.core.k8s module` module to deploy our application into the eks cluster. 
+- This module have these prerequisites:
+  - python >= 3.9
+  - kubernetes >= 24.2.0
+  - PyYAML >= 3.11
+  - jsonpatch
+
+Then we can simply use this module in our playbook to deploy our application into the eks cluster. Example of this is below:
+```yaml
+---
+- name: deploy app in new namespace
+  hosts: localhost
+  tasks:
+    - name: Create a k8s namespace
+      kubernetes.core.k8s:
+        name: my-app
+        api_version: v1
+        kind: Namespace
+        state: present
+        kubeconfig: kubeconfig_my-cluster
+    - name: deploy nginx app
+      kubernetes.core.k8s:
+        src: nginx-config.yaml
+        state: present
+        kubeconfig: kubeconfig_my-cluster
+        namespace: my-app
+```
+- so above we're creating a new namespace `my-app` in our eks cluster, and then we're deploying our nginx application using the `nginx-config.yaml` file into that namespace.
+
+## Creating dedicated control node for ansible
+
+- We will have a dedicated control node, and a seperate node on which our jenkins server is setup. Then through ansible we'll configure 2 ec2 instance.
+
+
+### Things to install for setup of control node:
+- Install ansible on control node
+- Install boto3 and botocore using this command (if you're on a linux machine): This will also install botocore.
+```bash
+apt install python3-boto3
+```
+- Then we need aws credentials for our control node because we'll setup dynamic inventory - which in background requires boto3 which uses aws credentials.
+  - And for credentials you can simply copy and paste content of `~/.aws/credentials` file from your local machine to the control node. Or you can also create a new user in aws iam and then generate access key and secret key for that user, and then use those credentials on control node.
+
+
+- Command to convert new open ssh key to classic open ssh format which has `-----BEGIN RSA PRIVATE KEY-----` in the starting.
+```bash
+ssh-keygen -p -f key.pem -m pem -P "" -N ""
+```
+
+- So the logic is simple - if we have a dedicated control node, we'll need to copy the ansible playbooks from jenkins server to control node, and then run the playbooks from control node to configure the ec2 instances. So we'll use `scp` command to copy the playbooks from jenkins server to control node, and then run the playbooks from control node.
+- We'll do the following in our jenkins pipeline script to copy the playbooks from jenkins server to control node:
+```groovy
+sshagent(credentials: ['ansible-server-key'], executable: '') {
+  sh "scp -o StrictHostKeyChecking=no ansible/* root@${ANSIBLE_SERVER}:/root"
+
+  withCredentials([sshUserPrivateKey(credentialsId: 'ec2-server-key', keyFileVariable: 'keyfile', usernameVariable: 'user')]){
+      sh 'scp $keyfile root@$ANSIBLE_SERVER:/root/key.pem'
+  }
+}
+```
+- Above we're using `sshagent` to use the ssh key for ansible server, and then we're using `scp` command to copy the playbooks from jenkins server to control node. And then we're using `withCredentials` to use the ssh key for ec2 server, and then we're using `scp` command to copy the ssh key from jenkins server to control node.
+- If we don't mention root@ before the ip of ansible server - jenkins will attach ansible as user.
+```groovy
+sh "scp -o StrictHostKeyChecking=no ansible/* root@x.x.x.x:/root"
+```
+- Make sure to save the ssh key in jenkins credentials with the id `ec2-server-key` and `ansible-server-key` and also make sure to save the ansible server ip in jenkins environment variable with the name `ANSIBLE_SERVER`.
+- After copying the playbooks to control node, we'll run the playbooks from control node to configure the ec2 instances. Example of running the playbook from control node is below:
+```groovy
+// We're using a "SSH Agent" and "SSH Pipline Steps" plugins in jenkins to run the playbook on remote server.
+def remote = [:]
+remote.name = "ansible-server"
+remote.host = ANSIBLE_SERVER
+remote.allowAnyHosts = true
+
+// Using withCredentials to use the ssh key for ec2 server
+withCredentials([sshUserPrivateKey(credentialsId: 'ansible-server-key', keyFileVariable: 'keyfile', usernameVariable: 'user')]){
+    remote.user = user
+    remote.identityFile = keyfile
+    
+    // Like this we can execute any script on remote server
+    sshScript remote: remote, script: "./pre-req-installs.sh"
+
+    // Running ansible playbook on remote server
+    sshCommand remote: remote, command: "ansible-playbook deploy-docker.yaml"
+}
+```
+
+- We should have single quotes and a variable with only $ infront of it - to avoid jenkisn warning like below.
+```
+[Pipeline] sh
+Warning: A secret was passed to "sh" using Groovy String interpolation, which is insecure.
+		 Affected argument(s) used the following variable(s): [keyfile]
+		 See https://jenkins.io/redirect/groovy-string-interpolation for details.
++ scp **** root@x.x.x.x:/root/file.pem
+[Pipeline] }
+```
+
+- To run commands on a remote server using jenkins we use a plugin named 
+
+**It has to be completed**
+
+## Roles
+As your Ansible playbooks become larger and the number of playbooks increases, it gets more and more difficult to manage all these files and keep control over all the plays and tasks. This is where Ansible roles come in and help structure the content.
+
+You can group your content in roles to easily reuse and share them with other users and break up large playbooks into smaller manageable files. Roles can contain
+
+- tasks that the role executes
+- static files that the role deploys
+- (default) variables for the tasks (which you can overwrite)
+- custom modules, which are used within this role
+
+Roles are like small applications that are easy to maintain and reuse in your playbooks. They can be developped and tested separately.
+
+A role has a defined directory structure. So it's easy to navigate and maintain the files of a role.
+```
+# playbooks
+site.yaml
+webservers.yaml
+fooservers.yaml
+roles/
+  common/
+    tasks/     # mandatory (each role must have at least a tasks folder)
+    handlers/
+    library/
+    files/
+    templates/
+    vars/
+    defaults/
+    meta/
+  webservers/
+    tasks/     # mandatory
+    meta/
+```
+
+Roles feel like functions: you extract common logic into roles and use it in different places with different paramaters. Default variables allow you to parameterize a role without having to define all the variable values as a user. Only if needed, you can overwrite the default values.
+```
+ansible/
+  roles/
+    create_user/  # <--
+      defaults/
+        main.yaml
+      tasks/
+        main.yaml
+    start_containers/  # <--
+      defaults/
+        main.yaml
+      files/
+        docker-compose.yaml
+      tasks/
+        main.yaml
+      vars/
+        main.yaml
+```
+```yaml
+- name: Create new linux user
+  hosts: all
+  become: yes
+  vars:
+    user_groups: adm, docker
+  roles:
+    create_user  # <--
+
+- name: Start docker container
+  hosts: all
+  become: yes
+  become_user: fesi
+  var_files:
+    project-vars
+  roles:
+    start_containers  # <--
+```
+
+You can write your own roles or use existing ones from the community. You can find such roles on [Ansible Galaxy](https://galaxy.ansible.com/home) (example: [Jenkins](https://galaxy.ansible.com/lean_delivery/jenkins)) or from public Git repositories like GitHub (example: [MySQL](https://github.com/geerlingguy/ansible-role-mysql)).
+
+See
+- [official doc](https://docs.ansible.com/ansible/latest/playbook_guide/playbooks_reuse_roles.html)
+- [variable precedence](https://docs.ansible.com/ansible/latest/playbook_guide/playbooks_variables.html#variable-precedence-where-should-i-put-a-variable)
+
+- **Order in which ansible looks for files referenced in roles**
+When a task inside a role references a relative file path (like in `copy`), Ansible searches in a fixed top-to-bottom fallback order and uses the first match it finds:
+
+1. `roles/<role_name>/files/<file>` — The role's own `files/` directory (highest priority).
+2. `roles/<role_name>/<file>` — The root of that role's folder.
+3. ` <playbook_dir>/files/<file>` — A `files/` folder next to your main playbook.
+4. ` <playbook_dir>/<file>` — The directory where your main playbook lives (your project root).
