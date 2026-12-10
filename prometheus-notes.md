@@ -66,6 +66,30 @@
     - [2. Default Alert Rules \& Rule States in Prometheus UI](#2-default-alert-rules--rule-states-in-prometheus-ui)
     - [Anatomy of a Prometheus Alert Rule](#anatomy-of-a-prometheus-alert-rule)
       - [Key Fields Explained](#key-fields-explained)
+  - [Creating \& Testing Custom Alert Rules](#creating--testing-custom-alert-rules)
+    - [1. Defining Custom Rules via `PrometheusRule` (`alert-rules.yaml`)](#1-defining-custom-rules-via-prometheusrule-alert-rulesyaml)
+      - [Breakdown of `alert-rules.yaml`](#breakdown-of-alert-rulesyaml)
+      - [Understanding the PromQL Expressions](#understanding-the-promql-expressions)
+    - [2. How the Prometheus Operator Loads New Rules Behind the Scenes](#2-how-the-prometheus-operator-loads-new-rules-behind-the-scenes)
+    - [3. Testing Alerts \& Understanding Alert Lifecycle States](#3-testing-alerts--understanding-alert-lifecycle-states)
+  - [Configuring Alertmanager for Email Notifications](#configuring-alertmanager-for-email-notifications)
+    - [1. Inspecting the Alertmanager UI \& Default Configuration](#1-inspecting-the-alertmanager-ui--default-configuration)
+    - [2. Configuring Email Alerts with `AlertmanagerConfig`](#2-configuring-email-alerts-with-alertmanagerconfig)
+      - [Step A: Generate a Gmail App Password \& Create a Secret](#step-a-generate-a-gmail-app-password--create-a-secret)
+      - [Step B: Apply the `AlertmanagerConfig` Manifest](#step-b-apply-the-alertmanagerconfig-manifest)
+      - [Breakdown of `AlertmanagerConfig`](#breakdown-of-alertmanagerconfig)
+    - [3. Live Reload \& End-to-End Alert Delivery](#3-live-reload--end-to-end-alert-delivery)
+  - [Monitoring Third-Party Applications: Redis with Redis Exporter](#monitoring-third-party-applications-redis-with-redis-exporter)
+    - [1. Current Monitoring Coverage vs. Application-Level Monitoring](#1-current-monitoring-coverage-vs-application-level-monitoring)
+    - [2. How the Redis Exporter Works](#2-how-the-redis-exporter-works)
+      - [Why Use the Helm Chart Instead of Manual Deployment?](#why-use-the-helm-chart-instead-of-manual-deployment)
+    - [3. Installing `prometheus-redis-exporter` via Helm](#3-installing-prometheus-redis-exporter-via-helm)
+      - [Step A: Configure `redis-value.yaml`](#step-a-configure-redis-valueyaml)
+      - [Step B: Install the Helm Chart](#step-b-install-the-helm-chart)
+      - [Step C: Verify in Prometheus UI](#step-c-verify-in-prometheus-ui)
+    - [4. Creating Custom Alert Rules for Redis (`redis-rules.yaml`)](#4-creating-custom-alert-rules-for-redis-redis-rulesyaml)
+    - [5. Importing a Pre-Built Redis Dashboard in Grafana](#5-importing-a-pre-built-redis-dashboard-in-grafana)
+      - [Steps to Import into Grafana](#steps-to-import-into-grafana)
 
 
 ## Why Prometheus?
@@ -590,3 +614,498 @@ annotations:
   * **`summary`:** A brief one-line overview of the issue.
   * **`description`:** Detailed context explaining what happened, supporting dynamic template variables like `{{ $labels.namespace }}` and `{{ $labels.pod }}`.
   * **`runbook_url`:** A direct link to documentation or troubleshooting steps for resolving that specific alert.
+
+
+## Creating & Testing Custom Alert Rules
+
+### 1. Defining Custom Rules via `PrometheusRule` (`alert-rules.yaml`)
+
+Instead of editing Prometheus configuration files directly, you define custom alerting rules as a Kubernetes Custom Resource (`PrometheusRule`):
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: main-rules
+  namespace: monitoring
+  labels:
+    app: kube-prometheus-stack
+    release: monitoring
+spec:
+  groups:
+    - name: main.rules
+      rules:
+        - alert: HostHighCpuLoad
+          expr: 100 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100 > 50
+          for: 2m
+          labels:
+            severity: warning
+            namespace: monitoring
+          annotations:
+            description: "CPU load on host is over 50%\n Value = {{ $value }}\n Instance = {{ $labels.instance }}\n"
+            summary: "Host CPU load high"
+
+        - alert: KubernetesPodCrashLooping
+          expr: kube_pod_container_status_restarts_total > 5
+          for: 0m
+          labels:
+            severity: critical
+            namespace: monitoring
+          annotations:
+            description: "Pod - {{ $labels.pod }} is CrashLooping\nTimes Restarted = {{ $value }}"
+            summary: "Kubernetes pod crash looping"
+```
+
+#### Breakdown of `alert-rules.yaml`
+
+* **`apiVersion` & `kind`:** Uses the Prometheus Operator API (`[monitoring.coreos.com/v1](https://monitoring.coreos.com/v1)`) and `PrometheusRule` resource type. *(Full schema details for `PrometheusRule` and `AlertmanagerConfig` are documented in the Prometheus Operator / OpenShift Monitoring APIs reference.)*
+* **`metadata.labels`:** Including `release: monitoring` is critical because the Prometheus Operator uses label selectors (`ruleSelector`) to decide which `PrometheusRule` objects belong to this Prometheus instance.
+* **`spec.groups`:** Organizes rules into named evaluation groups (`main.rules`).
+* **`for`:** Sets how long the condition must stay true before firing (`2m` for CPU spikes to ignore brief bursts; `0m` for CrashLooping so it fires immediately).
+* **`labels` & `annotations`:** Attach routing metadata (`severity`) and human-readable alert text using Go template variables (`{{ $value }}` for the evaluated metric result and `{{ $labels.<key> }}` for label values).
+
+#### Understanding the PromQL Expressions
+
+1. **High Host CPU Load (`HostHighCpuLoad`):**
+   ```promql
+   100 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100 > 50
+   ```
+   * `node_cpu_seconds_total{mode="idle"}` tracks cumulative CPU idle seconds per core (from Node Exporter).
+   * `rate(...[2m])` calculates the per-second idle rate over the last 2 minutes.
+   * `avg by (instance) (...) * 100` averages idle time across all CPU cores per node (`instance`) and converts it to an idle percentage.
+   * `100 - ... > 50` inverts idle percentage into active CPU usage percentage and triggers if it exceeds `50%`.
+
+2. **Pod CrashLooping (`KubernetesPodCrashLooping`):**
+   ```promql
+   kube_pod_container_status_restarts_total > 5
+   ```
+   * Uses a metric from `kube-state-metrics` that counts total container restarts, triggering whenever any container restarts more than `5` times.
+
+---
+
+### 2. How the Prometheus Operator Loads New Rules Behind the Scenes
+
+In the generated Prometheus configuration, `rule_files` points to a mounted directory backed by a Kubernetes `ConfigMap` (`prometheus-monitoring-kube-prometheus-prometheus-rulefiles-0/*.yaml`):
+
+* **Why Manual Edits Fail:** You cannot manually edit that `ConfigMap` or the mounted YAML files because the **Prometheus Operator** runs a continuous reconciliation loop. If you modify the `ConfigMap` directly, the Operator detects configuration drift and overwrites your changes with its desired state.
+* **How CRDs Solve This:**
+  1. You apply your manifest with `kubectl apply -f alert-rules.yaml`.
+  2. The **Prometheus Operator** watches the Kubernetes API for `PrometheusRule` CRDs matching `release: monitoring`, validates the YAML, and automatically writes your rules into the managed `rulefiles` `ConfigMap`.
+  3. Inside the Prometheus pod (`prometheus-monitoring-kube-prometheus-prometheus-0`), the **`config-reloader`** sidecar container detects the updated `ConfigMap` file and triggers a live reload via Prometheus's HTTP reload endpoint (`/-/reload`).
+* **Verifying the Reload:** You can check the sidecar container logs to confirm the reload succeeded:
+  ```bash
+  kubectl logs prometheus-monitoring-kube-prometheus-prometheus-0 -n monitoring -c config-reloader
+  ```
+
+---
+
+### 3. Testing Alerts & Understanding Alert Lifecycle States
+
+Once applied, the new rules (`HostHighCpuLoad` and `KubernetesPodCrashLooping`) appear under the **Alerts** tab in the Prometheus UI.
+
+To test `HostHighCpuLoad`, spin up a temporary stress-test pod that saturates 4 CPU cores for 120 seconds:
+
+```bash
+kubectl run cpu-test --image=containerstack/cpustress -- --cpu 4 --timeout 120s --metrics-brief
+```
+
+As CPU usage spikes above 50% on Grafana dashboards, the alert moves through three states in the Prometheus UI:
+
+1. **Inactive (Green):** The PromQL expression is false (CPU is under 50%).
+2. **Pending (Yellow):** The PromQL expression evaluated to true, and Prometheus is waiting for the `for: 2m` timer to complete before escalating.
+3. **Firing (Red):** The condition remained true for the full `2m` duration. Prometheus now actively pushes the firing alert to **Alertmanager**.
+
+---
+
+## Configuring Alertmanager for Email Notifications
+
+### 1. Inspecting the Alertmanager UI & Default Configuration
+
+Forward local port `9093` to the internal Alertmanager service to inspect its Web UI (`http://localhost:9093`):
+
+```bash
+kubectl port-forward service/monitoring-kube-prometheus-alertmanager 9093:9093 -n monitoring &
+```
+
+Under **Status** in the Alertmanager UI, you can view the active default configuration flow:
+
+* **`global:`** Defines global settings such as `resolve_timeout` (how long Alertmanager waits before marking an alert resolved if Prometheus stops sending it).
+* **`route:`** The root routing tree that receives all incoming alerts, groups related alerts together (`group_by`), waits briefly to batch simultaneous alerts (`group_wait`), and controls re-notification frequency (`repeat_interval`).
+* **`receivers:`** Defines notification endpoints. By default, `kube-prometheus-stack` routes unmatched alerts to a `null` receiver (a blackhole receiver used for the always-firing `Watchdog` health-check alert).
+
+### 2. Configuring Email Alerts with `AlertmanagerConfig`
+
+To send real notifications via Gmail SMTP, create a Kubernetes Secret holding your credentials and an `AlertmanagerConfig` CRD:
+
+#### Step A: Generate a Gmail App Password & Create a Secret
+
+* Standard Gmail passwords are blocked by SMTP clients when 2-Step Verification (2FA) is enabled. Enable **2-Step Verification** in your Google Account security settings and generate a 16-character **App Password**.
+* Store that App Password in a Kubernetes `Secret` inside the `monitoring` namespace:
+  ```bash
+  kubectl create secret generic gmail-auth \
+    --from-literal=password='<YOUR_16_CHAR_APP_PASSWORD>' \
+    -n monitoring
+  ```
+
+> Notes: You can also see all the alerts that have been fired in json format in alert manager on this - ```http://localhost:9093/api/v2/alerts```
+> This has all the details of the alert like the labels, annotations, start time, end time, etc.
+
+#### Step B: Apply the `AlertmanagerConfig` Manifest
+
+```yaml
+apiVersion: monitoring.coreos.com/v1alpha1
+kind: AlertmanagerConfig
+metadata:
+  name: main-rules-alert-config
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  route:
+    receiver: 'email'
+    repeatInterval: 30m
+    routes:
+      - matchers:
+          - name: alertname
+            value: HostHighCpuLoad
+      - matchers:
+          - name: alertname
+            value: KubernetesPodCrashLooping
+        repeatInterval: 10m
+  receivers:
+    - name: 'email'
+      emailConfigs:
+        - to: 'your-email@gmail.com'
+          from: 'your-email@gmail.com'
+          smarthost: 'smtp.gmail.com:587'
+          authUsername: 'your-email@gmail.com'
+          authIdentity: 'your-email@gmail.com'
+          authPassword:
+            name: gmail-auth
+            key: password
+```
+
+#### Breakdown of `AlertmanagerConfig`
+
+* **`apiVersion` & `kind`:** Uses `[monitoring.coreos.com/v1alpha1](https://monitoring.coreos.com/v1alpha1)` and `AlertmanagerConfig`, allowing declarative Alertmanager routing without manually editing the main Alertmanager Secret.
+* **`metadata.labels`:** `release: monitoring` ensures the Prometheus Operator discovers and merges this config into the running Alertmanager instance.
+* **`spec.route`:**
+  * Sets `'email'` as the default `receiver` and sets a default `repeatInterval: 30m` (resending notifications every 30 minutes if an alert stays firing).
+  * **`routes` (Child Routes):** Uses `matchers` to match specific `alertname` labels (`HostHighCpuLoad` inherits the 30-minute repeat interval, while `KubernetesPodCrashLooping` overrides it to `10m` for faster reminders).
+* **`spec.receivers` (`emailConfigs`):**
+  * Configures Gmail's SMTP server (`smtp.gmail.com:587`), sender/recipient addresses, and authentication details.
+  * `authPassword` securely references the `password` key inside the `gmail-auth` Kubernetes `Secret` rather than hardcoding credentials in YAML.
+
+### 3. Live Reload & End-to-End Alert Delivery
+
+1. Apply the configuration with `kubectl apply -f alertmanager-config.yaml`.
+2. Just like with Prometheus, the **Prometheus Operator** detects the new `AlertmanagerConfig` CRD, updates Alertmanager's configuration `Secret`, and the **`config-reloader`** sidecar container inside the Alertmanager pod (`alertmanager-monitoring-kube-prometheus-alertmanager-0`) detects the file change and triggers a live reload of Alertmanager.
+3. Once an alert transitions to **Firing** in Prometheus, Prometheus pushes it to Alertmanager, which matches the route and dispatches an email containing the alert's `summary`, `description`, metric `$value`, and target `$labels` directly to your inbox.
+
+
+
+## Monitoring Third-Party Applications: Redis with Redis Exporter
+
+### 1. Current Monitoring Coverage vs. Application-Level Monitoring
+
+Up to this point, the stack covers infrastructure and platform layers out of the box:
+* **Monitored:** Kubernetes components, Cluster Node resource consumption (CPU/RAM/Disk), and the Prometheus stack itself.
+* **Not Yet Monitored:** Third-party services (such as **Redis**) and custom microservices (such as the `online-shop` app).
+
+While Kubernetes tracks whether the `redis-cart` pod is running, it has no visibility into **application-level** Redis health—such as whether Redis is experiencing too much load, hitting max client connections, or failing internally.
+
+### 2. How the Redis Exporter Works
+
+Because Redis does not natively expose a Prometheus `/metrics` endpoint, we deploy the community **Redis Exporter** ([redis_exporter](https://github.com/oliver006/redis_exporter)):
+
+1. **Fetch:** `redis-exporter` connects to the `redis-cart` service and queries internal Redis stats (`INFO` metrics).
+2. **Translate:** It converts Redis-specific metrics into the Prometheus text format.
+3. **Expose:** It exposes those metrics on its own HTTP `/metrics` endpoint.
+4. **Discover & Scrape:** A **`ServiceMonitor`** custom resource tells the Prometheus Operator about the exporter service so Prometheus automatically scrapes `/metrics`.
+
+#### Why Use the Helm Chart Instead of Manual Deployment?
+
+Deploying `redis_exporter` manually requires writing and wiring multiple Kubernetes objects (`Deployment`, `Service`, `ServiceMonitor`, `Secret` for Redis credentials, and RBAC rules). Using the official community Helm chart (`prometheus-redis-exporter`) packages all of these resources into a single configurable release.
+
+### 3. Installing `prometheus-redis-exporter` via Helm
+
+#### Step A: Configure `redis-value.yaml`
+
+Create a custom values file (`redis-value.yaml`) to enable the `ServiceMonitor` and point the exporter to your Redis service:
+
+```yaml
+serviceMonitor:
+  enabled: true
+  labels:
+    release: monitoring
+redisAddress: redis://redis-cart.default.svc.cluster.local:6379
+# redisAddress: redis://redis-cart:6379
+```
+
+* **Cross-Namespace vs. Same-Namespace DNS:**
+  * Because `redis-exporter` is installed inside the `monitoring` namespace while the `redis-cart` service runs in the `default` namespace, `redisAddress` uses the full Kubernetes cluster DNS name (`redis://redis-cart.default.svc.cluster.local:6379`).
+  * If both `redis-exporter` and `redis-cart` are deployed in the **same** namespace, you can use the short service name instead (`redis://redis-cart:6379`).
+* **Additional Chart Options:** Only minimal required settings are overridden here, but the chart supports many production configurations—such as passing Redis username/password authentication via Secrets, TLS certificates, custom annotations, and resource limits. Full options are documented in the chart README: `[https://github.com/prometheus-community/helm-charts/blob/main/charts/prometheus-redis-exporter/README.md](https://github.com/prometheus-community/helm-charts/blob/main/charts/prometheus-redis-exporter/README.md)`.
+
+#### Step B: Install the Helm Chart
+
+Run the Helm install command inside the `monitoring` namespace:
+
+```bash
+helm install redis-exporter oci://ghcr.io/prometheus-community/charts/prometheus-redis-exporter -f redis-value.yaml -n monitoring
+```
+
+#### Step C: Verify in Prometheus UI
+
+1. **Status -> Targets:** A new `serviceMonitor/monitoring/redis-exporter/...` target entry appears in the `UP` state.
+2. **Graph (Query Editor):** All Redis metrics (prefixed with `redis_`, such as `redis_up`, `redis_connected_clients`, and `redis_memory_used_bytes`) become available for querying and alerting.
+
+---
+
+### 4. Creating Custom Alert Rules for Redis (`redis-rules.yaml`)
+
+Using the newly exposed Redis metrics, define a `PrometheusRule` CRD to alert when Redis goes down or approaches its connection limit:
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: redis-rules
+  namespace: monitoring
+  labels:
+    app: kube-prometheus-stack
+    release: monitoring
+spec:
+  groups:
+    - name: redis-rules
+      rules:
+        - alert: RedisDown
+          expr: 'redis_up == 0'
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: Redis down (instance {{ $labels.instance }})
+            description: "Redis instance is down\n  VALUE = {{ $value }}\n  LABELS = {{ $labels }}"
+
+        - alert: RedisTooManyConnections
+          expr: 'redis_connected_clients / redis_config_maxclients * 100 > 90 and redis_config_maxclients > 0'
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: Redis too many connections (instance {{ $labels.instance }})
+            description: "Redis is running out of connections (> 90% used)\n  VALUE = {{ $value }}\n  LABELS = {{ $labels }}"
+```
+
+* **`RedisDown`:** Fires a `critical` alert if `redis_up == 0` continuously for `1m`.
+* **`RedisTooManyConnections`:** Calculates active client percentage (`redis_connected_clients / redis_config_maxclients * 100`) and fires a `warning` alert if usage exceeds `90%` for `2m` (provided `maxclients` is configured above `0`).
+* **Community Alert Rule Templates:** Rather than writing every PromQL alert from scratch, you can browse ready-made rule templates for Redis and other databases in the Awesome Prometheus Alerts catalog: `[https://samber.github.io/awesome-prometheus-alerts/rules/databases/redis/](https://samber.github.io/awesome-prometheus-alerts/rules/databases/redis/)`.
+
+---
+
+### 5. Importing a Pre-Built Redis Dashboard in Grafana
+
+Instead of building Redis charts panel-by-panel, you can import a community-maintained Grafana dashboard designed specifically for `redis_exporter`:
+
+* **Dashboard Reference:** `[https://grafana.com/grafana/dashboards/763-redis-dashboard-for-prometheus-redis-exporter-1-x/](https://grafana.com/grafana/dashboards/763-redis-dashboard-for-prometheus-redis-exporter-1-x/)` (Dashboard ID: **`763`**).
+
+#### Steps to Import into Grafana
+
+1. Open the Grafana UI and navigate to **Dashboards** in the left sidebar.
+2. Click the **New** dropdown button (top right) and select **Import**.
+3. Enter the dashboard ID **`763`** (or paste the full Grafana dashboard URL) into the **Import via grafana.com** field and click **Load**.
+4. Select your **Prometheus** data source (`default`) from the dropdown menu, choose a folder, and click **Import**.
+5. Grafana immediately renders full time-series panels for Redis uptime, connected clients, memory usage, commands per second, and cache hit/miss ratios.
+
+## Monitoring Your Own Application (Node.js with `prom-client`)
+
+### 1. Overview & Workflow
+
+At this stage, cluster nodes, Kubernetes components, the Prometheus stack, and third-party services like Redis are monitored. To monitor your own custom application (such as a Node.js web service), you instrument the source code using a Prometheus client library matching your programming language (`prom-client` for Node.js).
+
+The end-to-end workflow follows four steps:
+1. Expose a `/metrics` endpoint in your Node.js application using `prom-client`.
+2. Containerize and deploy the application inside your Kubernetes cluster.
+3. Create a **`ServiceMonitor`** custom resource so Prometheus automatically scrapes the new target.
+4. Build custom alerting rules and Grafana dashboards using the scraped application metrics.
+
+---
+
+### 2. Instrumenting the Node.js Application (`server.js`)
+
+As a developer, your job is to **define the metrics** you want to track and **record values inside your route logic**. Below is the instrumented Express application:
+
+```javascript
+const express = require('express');
+const path = require('path');
+const fs = require('fs');
+const app = express();
+
+const client = require('prom-client');
+const collectDefaultMetrics = client.collectDefaultMetrics;
+// Probe every 5th second.
+collectDefaultMetrics({ timeout: 5000 });
+
+const httpRequestsTotal = new client.Counter({
+  name: 'http_request_operations_total',
+  help: 'Total number of Http requests'
+});
+
+const httpRequestDurationSeconds = new client.Histogram({
+  name: 'http_request_duration_seconds',
+  help: 'Duration of Http requests in seconds',
+  buckets: [0.1, 0.5, 2, 5, 10]
+});
+
+app.get('/metrics', async (req, res) => {
+  res.set('Content-Type', client.register.contentType);
+  res.end(await client.register.metrics());
+});
+
+app.get('/', function (req, res) {
+  // Simulate sleep for a random number of milliseconds
+  var start = new Date();
+  var simulateTime = Math.floor(Math.random() * (10000 - 500 + 1) + 500);
+
+  setTimeout(function (argument) {
+    // Simulate execution time
+    var end = new Date() - start;
+    httpRequestDurationSeconds.observe(end / 1000); // convert to seconds
+  }, simulateTime);
+
+  httpRequestsTotal.inc();
+  res.sendFile(path.join(__dirname, "index.html"));
+});
+
+app.get('/profile-picture-andrea', function (req, res) {
+  const img = fs.readFileSync(path.join(__dirname, "images/profile-andrea.jpg"));
+  res.writeHead(200, { 'Content-Type': 'image/jpg' });
+  res.end(img, 'binary');
+});
+
+app.get('/profile-picture-ari', function (req, res) {
+  const img = fs.readFileSync(path.join(__dirname, "images/profile-ari.jpeg"));
+  res.writeHead(200, { 'Content-Type': 'image/jpg' });
+  res.end(img, 'binary');
+});
+
+app.listen(3000, function () {
+  console.log("app listening on port 3000!");
+});
+```
+
+#### Code Breakdown & Purpose
+
+* **Default Metrics (`collectDefaultMetrics`):**
+  * Automatically collects standard Prometheus-recommended process metrics alongside Node.js runtime metrics (such as event loop lag, heap memory usage, active handles, and garbage collection).
+  * *(Note: In newer versions of `prom-client`, `collectDefaultMetrics()` runs automatically without needing a `timeout` option.)*
+* **Custom Counter (`http_request_operations_total`):**
+  * A cumulative metric that only increases (and resets to `0` if the Node.js process restarts).
+  * Calling `httpRequestsTotal.inc()` inside the `/` route increments the counter by `1` on every incoming request.
+* **Custom Histogram (`http_request_duration_seconds`):**
+  * Samples request durations and sorts observations into configurable latency buckets (`[0.1, 0.5, 2, 5, 10]` seconds) to track response-time distribution and frequency.
+  * **Why random delay is simulated:** In a simple local app, responses finish in a few milliseconds, producing a flat graph. Adding a random delay (`500ms` to `10,000ms`) imitates realistic, variable production processing times so latency graphs and histogram buckets show meaningful variation. `httpRequestDurationSeconds.observe(end / 1000)` records the elapsed duration in seconds.
+* **Exposing `/metrics` (`client.register`):**
+  * Registers a dedicated HTTP `GET /metrics` route that sets the proper Prometheus content-type header (`client.register.contentType`) and outputs all collected default and custom metrics (`await client.register.metrics()`). Running the app locally and visiting `http://localhost:3000/metrics` displays this raw text output.
+
+---
+
+### 3. Deploying to Kubernetes & Configuring `ServiceMonitor`
+
+#### Step A: Build Image & Create Registry Pull Secret
+
+1. Build the Docker image for your Node.js app and push it to your private Docker Hub repository.
+2. Create a Kubernetes `docker-registry` Secret (`my-registry-key`) in the `default` namespace so Kubernetes nodes can authenticate and pull the private image:
+   ```bash
+   kubectl create secret docker-registry my-registry-key \
+     --docker-server=https://index.docker.io/v1/ \
+     --docker-username=<DOCKERHUB_USERNAME> \
+     --docker-password=<DOCKERHUB_PASSWORD_OR_TOKEN> \
+     --docker-email=<YOUR_EMAIL>
+   ```
+
+#### Step B: Apply `Deployment`, `Service`, and `ServiceMonitor`
+
+```yaml
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nodeapp
+  labels:
+    app: nodeapp
+spec:
+  selector:
+    matchLabels:
+      app: nodeapp
+  template:
+    metadata:
+      labels:
+        app: nodeapp
+    spec:
+      imagePullSecrets:
+        - name: my-registry-key
+      containers:
+        - name: nodeapp
+          image: <your-dockerhub-username>/<image-name>:<tag>
+          ports:
+            - containerPort: 3000
+          imagePullPolicy: Always
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nodeapp
+  labels:
+    app: nodeapp
+spec:
+  type: ClusterIP
+  selector:
+    app: nodeapp
+  ports:
+    - name: service
+      protocol: TCP
+      port: 3000
+      targetPort: 3000
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: monitoring-node-app
+  labels:
+    release: monitoring
+    app: nodeapp
+spec:
+  endpoints:
+    - path: /metrics
+      port: service
+      targetPort: 3000
+  namespaceSelector:
+    matchNames:
+      - default
+  selector:
+    matchLabels:
+      app: nodeapp
+```
+
+#### Breakdown of the Kubernetes & `ServiceMonitor` Manifests
+
+* **`Deployment` (`nodeapp`):**
+  * Runs your containerized Node.js app on port `3000`, attaches the `app: nodeapp` pod label, and references `imagePullSecrets: [name: my-registry-key]` to pull from your private Docker Hub repository.
+* **`Service` (`nodeapp`):**
+  * Exposes the `nodeapp` pods internally via a `ClusterIP` service on port `3000`.
+  * **Important:** Notice the named port `name: service` under `ports:`—`ServiceMonitor` references ports by their **string name** rather than numeric port number.
+* **`ServiceMonitor` (`monitoring-node-app`):**
+  * **`metadata.labels` (`release: monitoring`):** Required so the Prometheus Operator's `serviceMonitorSelector` discovers this resource and adds it to your `monitoring` Prometheus server.
+  * **`spec.endpoints`:** Tells Prometheus to scrape `/metrics` on the service port named `service` (which maps to container `targetPort: 3000`).
+  * **`spec.namespaceSelector` (`matchNames: [default]`):** Tells Prometheus to look for the target `Service` inside the `default` namespace (even if the `ServiceMonitor` itself is created in `monitoring` or `default`).
+  * **`spec.selector` (`matchLabels: app: nodeapp`):** Matches the `Service` labeled `app: nodeapp`, allowing Prometheus to dynamically discover all backing pod IPs.
+
+---
+
+### 4. Verifying Targets, Alerts & Grafana Dashboards
+
+1. **Prometheus UI (`Status -> Targets`):** Once applied, `serviceMonitor/default/monitoring-node-app/0` (or `monitoring/...`) appears as an `UP` target.
+2. **Prometheus UI (`Graph`):** Your custom metrics (`http_request_operations_total`, `http_request_duration_seconds_bucket`, `_sum`, `_count`) and Node.js default metrics (`nodejs_eventloop_lag_seconds`, `process_resident_memory_bytes`, etc.) become queryable via PromQL.
+3. **Custom Alerts & Grafana Panels:** You can now write `PrometheusRule` alerts on your app's request rate or p95 latency (using `histogram_quantile()`) and build custom Grafana dashboard panels visualizing request traffic and response-time distributions over time.
